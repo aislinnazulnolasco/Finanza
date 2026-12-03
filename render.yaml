@@ -1,0 +1,43 @@
+# Render Blueprint — Finanza. (Django + PostgreSQL)
+# Uso: en Render, New > Blueprint y conecta el repo de GitHub.
+# Render crea la base de datos y el Web Service con estas definiciones.
+services:
+  - type: web
+    name: finanza
+    runtime: python
+    plan: free
+    buildCommand: ./build.sh
+    startCommand: gunicorn finanza_project.wsgi:application --bind 0.0.0.0:$PORT --workers 2
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "false"
+      - key: DB_ENGINE
+        value: postgresql
+      - key: DATABASE_URL
+        fromDatabase:
+          name: finanza-db
+          property: connectionString
+      - key: ALLOWED_HOSTS
+        value: .onrender.com
+      - key: EMAIL_BACKEND
+        value: django.core.mail.backends.console.EmailBackend
+      - key: ADMIN_EMAIL
+        value: admin@finanza.local
+      - key: ADMIN_USERNAME
+        value: administrador
+      # La contraseña del admin NO va en el repo: ponla en el dashboard de
+      # Render (Environment) antes del primer deploy. Sugerencia solo-demo:
+      # FinanzaDemo!2026 (ver CREDENCIALES_DEMO.md). Si no la pones, el
+      # deploy sigue y el admin se crea luego desde la Shell de Render.
+      - key: ADMIN_PASSWORD
+        sync: false
+
+databases:
+  - name: finanza-db
+    plan: free
+    databaseName: finanza_db
+    user: finanza_app
