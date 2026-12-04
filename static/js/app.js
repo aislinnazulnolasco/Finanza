@@ -19,6 +19,47 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const bars = document.querySelector('#grafica-gastos');
   if (bars) renderBars({fijos:bars.dataset.fijos,variables:bars.dataset.variables,imprevistos:bars.dataset.imprevistos});
+  // Presupuestos: la fecha final se calcula sola según el periodo elegido y no se puede cambiar a mano.
+  // Semanal: inicio + 6 días (7 días en total). Quincenal: inicio + 14 días (15 días en total).
+  // Mensual: el día anterior al mismo día del mes siguiente; si el mes siguiente es más corto,
+  // se usa su último día (ej. 31 de enero -> 28 de febrero, fin el 27). Mismas reglas que Presupuesto.clean().
+  const periodoEl = document.querySelector('#id_periodo');
+  const inicioEl = document.querySelector('#id_fecha_inicio');
+  const finEl = document.querySelector('#id_fecha_fin');
+  if (periodoEl && inicioEl && finEl) {
+    const aISO = fecha => `${fecha.getFullYear()}-${String(fecha.getMonth() + 1).padStart(2, '0')}-${String(fecha.getDate()).padStart(2, '0')}`;
+    const calcularFin = () => {
+      if (!inicioEl.value || !periodoEl.value) return;
+      const partes = inicioEl.value.split('-').map(Number);
+      const inicio = new Date(partes[0], partes[1] - 1, partes[2]);
+      if (Number.isNaN(inicio.getTime())) return;
+      let fin;
+      if (periodoEl.value === 'SEMANAL') fin = new Date(inicio.getFullYear(), inicio.getMonth(), inicio.getDate() + 6);
+      else if (periodoEl.value === 'QUINCENAL') fin = new Date(inicio.getFullYear(), inicio.getMonth(), inicio.getDate() + 14);
+      else if (periodoEl.value === 'MENSUAL') {
+        const proximo = new Date(inicio.getFullYear(), inicio.getMonth() + 1, 1);
+        const ultimoDia = new Date(proximo.getFullYear(), proximo.getMonth() + 1, 0).getDate();
+        proximo.setDate(Math.min(inicio.getDate(), ultimoDia));
+        fin = new Date(proximo.getFullYear(), proximo.getMonth(), proximo.getDate() - 1);
+      } else return;
+      finEl.value = aISO(fin);
+    };
+    // readonly (NO disabled): el valor sí se envía al guardar, pero no se puede escribir a mano.
+    finEl.readOnly = true;
+    finEl.setAttribute('aria-readonly', 'true');
+    finEl.title = 'La fecha final se calcula sola según el periodo elegido.';
+    if (!document.querySelector('#nota-fecha-fin')) {
+      const nota = document.createElement('small');
+      nota.id = 'nota-fecha-fin';
+      nota.className = 'hint';
+      nota.textContent = 'La fecha final se calcula sola según el periodo elegido y no se puede cambiar a mano.';
+      finEl.insertAdjacentElement('afterend', nota);
+    }
+    periodoEl.addEventListener('change', calcularFin);
+    inicioEl.addEventListener('change', calcularFin);
+    finEl.addEventListener('change', calcularFin);
+    calcularFin();
+  }
   const money = amount => new Intl.NumberFormat('es-MX',{style:'currency',currency:'MXN',minimumFractionDigits:2}).format(Number(amount));
   // Las peticiones GET no necesitan CSRF; Django protege por sesión y dueño del recurso.
   document.querySelector('#rango-form')?.addEventListener('submit', async event => {
