@@ -24,7 +24,8 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from core.models import (
-    Ahorro, Categoria, Deuda, GastoFijo, Movimiento, Presupuesto, Usuario,
+    Ahorro, AbonoDeuda, Categoria, Deuda, GastoFijo, Movimiento,
+    PartidaPresupuesto, Presupuesto, Usuario,
 )
 from core.services import abonar_deuda, aportar_ahorro, pagar_gasto_fijo
 
@@ -35,7 +36,15 @@ class Command(BaseCommand):
     help = 'Carga datos demo realistas (solo demostración).'
 
     def handle(self, *args, **options):
-        Usuario.objects.filter(email__iexact='demo@finanza.local').delete()
+        # Borrar primero lo que protege movimientos: los presupuestos protegen
+        # su fuente de ingreso y los abonos protegen su movimiento. Si se
+        # borrara al usuario directo, Django rechazaría el borrado.
+        demo_qs = Usuario.objects.filter(email__iexact='demo@finanza.local')
+        if demo_qs.exists():
+            demo_id = demo_qs.values_list('pk', flat=True).first()
+            Presupuesto.objects.filter(usuario_id=demo_id).delete()
+            AbonoDeuda.objects.filter(deuda__usuario_id=demo_id).delete()
+        demo_qs.delete()
         demo = Usuario.objects.create_user(
             username='demo', email='demo@finanza.local',
             password='DemoFinanza!2026', first_name='Aislinn',
@@ -66,6 +75,15 @@ class Command(BaseCommand):
             fuente_ingreso=salario)
         self.stdout.write(
             '  + Presupuesto mensual $6,000.00 (01–31 dic), fuente: Salario $12,000.00')
+        # El presupuesto de diciembre es agrupado: dos partidas que suman su
+        # total, para que se vea de qué se compone.
+        PartidaPresupuesto.objects.create(
+            presupuesto=presupuesto, nombre='Gastos del hogar', monto=D('3500.00'))
+        PartidaPresupuesto.objects.create(
+            presupuesto=presupuesto, nombre='Comida y despensa', monto=D('2500.00'))
+        self.stdout.write(
+            '  + Partidas del presupuesto: Gastos del hogar $3,500.00 '
+            '(58.3%) y Comida y despensa $2,500.00 (41.7%)')
 
         # 3. Gasto fijo Internet $500 mensual, vence el 1ro: se paga y genera
         #    el siguiente vencimiento (01-ene) en estado Pendiente.
