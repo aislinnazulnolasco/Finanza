@@ -36,6 +36,50 @@ def resumen(usuario, desde=None, hasta=None):
             'por_cobrar':sum((d.saldo_pendiente for d in Deuda.objects.filter(usuario=usuario,tipo='COBRAR')), CERO)}
 
 
+def agregar_partida_a_presupuesto(usuario, nombre_partida, categoria, monto, periodo,
+                                  fecha_inicio, fecha_fin, fuente_ingreso=None,
+                                  nombre_presupuesto=None):
+    """Crea un presupuesto o, si ya existe uno de la misma categoría en el
+    mismo periodo y con la misma fuente, le agrega una partida.
+
+    Devuelve (presupuesto, partida, se_creo_presupuesto_nuevo).
+    La agrupación solo aplica con categoría: sin categoría no hay nada con
+    qué juntarlo y cada presupuesto sigue siendo independiente.
+    El total del presupuesto resultante es la suma de sus partidas y se
+    valida contra la fuente de ingreso antes de guardar nada.
+    """
+    from .models import PartidaPresupuesto
+    if monto is None or monto <= 0:
+        raise ValidationError('El monto de la partida debe ser positivo.')
+    with transaction.atomic():
+        existente = None
+        if categoria is not None:
+            q = Presupuesto.objects.select_for_update().filter(
+                usuario=usuario, categoria=categoria, periodo=periodo,
+                fecha_inicio=fecha_inicio, fecha_fin=fecha_fin)
+            q = q.filter(fuente_ingreso=fuente_ingreso) if fuente_ingreso else q.filter(fuente_ingreso__isnull=True)
+            existente = q.first()
+        if existente is not None:
+            # Validar el total nuevo contra la fuente ANTES de crear la partida:
+            # se copia el presupuesto en memoria con el total sumado y se corre
+            # su clean() (que ya revisa que la fuente alcance).
+            existente.monto_limite = existente.monto_limite + monto
+            existente.clean()
+            partida = PartidaPresupuesto.objects.create(
+                presupuesto=existente, nombre=nombre_partida, monto=monto)
+            existente.refresh_from_db()
+            return existente, partida, False
+        presupuesto = Presupuesto.objects.create(
+            usuario=usuario,
+            nombre=nombre_presupuesto or (f'{categoria.nombre} — {dict(Presupuesto.PERIODOS)[periodo]}' if categoria else 'Presupuesto general'),
+            categoria=categoria, monto_limite=monto, periodo=periodo,
+            fecha_inicio=fecha_inicio, fecha_fin=fecha_fin,
+            fuente_ingreso=fuente_ingreso)
+        partida = PartidaPresupuesto.objects.create(
+            presupuesto=presupuesto, nombre=nombre_partida, monto=monto)
+        return presupuesto, partida, True
+
+
 def actualizar_alertas(usuario):
     """Una alerta única por presupuesto y estado; reabre solo al cambiar de estado."""
     for p in Presupuesto.objects.filter(usuario=usuario):

@@ -8,10 +8,11 @@ from django.urls import reverse
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.utils import timezone
-from .models import Usuario,Categoria,Movimiento,Presupuesto,Ahorro,GastoFijo,Deuda,Alerta,VerificacionCorreo
+from .models import Usuario,Categoria,Movimiento,Presupuesto,PartidaPresupuesto,Ahorro,GastoFijo,Deuda,Alerta,VerificacionCorreo
 from .forms import MovimientoForm, PresupuestoForm
 from .services import (resumen,actualizar_alertas,aportar_ahorro,pagar_gasto_fijo,
-                       cancelar_pago_fijo,abonar_deuda,activar_cuenta,enviar_activacion)
+                       cancelar_pago_fijo,abonar_deuda,activar_cuenta,enviar_activacion,
+                       agregar_partida_a_presupuesto)
 
 @override_settings(EMAIL_BACKEND='django.core.mail.backends.locmem.EmailBackend')
 class FinanzaTests(TestCase):
@@ -141,6 +142,69 @@ class FinanzaTests(TestCase):
         otro=Presupuesto(nombre='Dos',**base)
         with self.assertRaises(ValidationError):otro.clean()
         self.assertEqual(p.fuente_ingreso,f)
+
+    def test_presupuestos_misma_categoria_se_juntan_en_uno(self):
+        # Dos presupuestos de la misma categoría en el mismo periodo: uno solo.
+        p1,part1,creado1=agregar_partida_a_presupuesto(self.u,'Súper',self.variable,Decimal('1000'),
+            'MENSUAL',date(2026,12,1),date(2026,12,31))
+        self.assertTrue(creado1)
+        p2,part2,creado2=agregar_partida_a_presupuesto(self.u,'Comida fuera',self.variable,Decimal('500'),
+            'MENSUAL',date(2026,12,1),date(2026,12,31))
+        self.assertFalse(creado2)
+        self.assertEqual(p1.pk,p2.pk)
+        self.assertEqual(Presupuesto.objects.filter(usuario=self.u).count(),1)
+        self.assertEqual(p2.monto_limite,Decimal('1500.00'))
+        self.assertEqual(p2.total_partidas(),Decimal('1500.00'))
+        partidas=list(p2.partidas.all())
+        self.assertEqual([(x.nombre,x.monto) for x in partidas],[('Súper',Decimal('1000.00')),('Comida fuera',Decimal('500.00'))])
+        self.assertEqual(partidas[0].porcentaje_del_total,Decimal('66.7'))
+        self.assertEqual(partidas[1].porcentaje_del_total,Decimal('33.3'))
+
+    def test_presupuesto_categoria_distinta_no_se_junta(self):
+        agregar_partida_a_presupuesto(self.u,'Súper',self.variable,Decimal('1000'),
+            'MENSUAL',date(2026,12,1),date(2026,12,31))
+        agregar_partida_a_presupuesto(self.u,'Renta',self.fijo,Decimal('2000'),
+            'MENSUAL',date(2026,12,1),date(2026,12,31))
+        self.assertEqual(Presupuesto.objects.filter(usuario=self.u).count(),2)
+
+    def test_presupuesto_periodo_distinto_no_se_junta(self):
+        agregar_partida_a_presupuesto(self.u,'Súper',self.variable,Decimal('1000'),
+            'MENSUAL',date(2026,12,1),date(2026,12,31))
+        agregar_partida_a_presupuesto(self.u,'Súper',self.variable,Decimal('1000'),
+            'SEMANAL',date(2026,12,1),date(2026,12,7))
+        self.assertEqual(Presupuesto.objects.filter(usuario=self.u).count(),2)
+
+    def test_form_crear_segundo_presupuesto_se_junta_y_muestra_total(self):
+        self.entrar()
+        datos={'nombre':'Compras diciembre','nombre_partida':'Súper','categoria':self.variable.pk,
+            'monto_limite':'1000.00','periodo':'MENSUAL','fecha_inicio':'2026-12-01','fecha_fin':'2026-12-31','fuente_ingreso':''}
+        r=self.client.post('/presupuestos/nuevo/',datos)
+        self.assertEqual(r.status_code,302)
+        datos.update({'nombre':'Compras diciembre','nombre_partida':'Comida fuera','monto_limite':'500.00'})
+        r=self.client.post('/presupuestos/nuevo/',datos)
+        self.assertEqual(r.status_code,302)
+        self.assertEqual(Presupuesto.objects.filter(usuario=self.u).count(),1)
+        p=Presupuesto.objects.get(usuario=self.u)
+        self.assertEqual(p.monto_limite,Decimal('1500.00'))
+        self.assertEqual(p.partidas.count(),2)
+        r=self.client.get(f'/presupuestos/{p.pk}/')
+        self.assertEqual(r.status_code,200)
+        self.assertContains(r,'Súper')
+        self.assertContains(r,'Comida fuera')
+        self.assertContains(r,'1500.00')
+
+    def test_eliminar_partida_recalcula_total_y_ultima_borra_presupuesto(self):
+        p,_,_=agregar_partida_a_presupuesto(self.u,'Súper',self.variable,Decimal('1000'),
+            'MENSUAL',date(2026,12,1),date(2026,12,31))
+        _p,_part2,_=agregar_partida_a_presupuesto(self.u,'Comida fuera',self.variable,Decimal('500'),
+            'MENSUAL',date(2026,12,1),date(2026,12,31))
+        primera=p.partidas.get(nombre='Súper')
+        primera.delete()
+        p.refresh_from_db()
+        self.assertEqual(p.monto_limite,Decimal('500.00'))
+        self.assertEqual(p.partidas.count(),1)
+        p.partidas.get(nombre='Comida fuera').delete()
+        self.assertFalse(Presupuesto.objects.filter(pk=p.pk).exists())
 
     def test_ahorro_no_es_nuevo_ingreso(self):
         self.ingreso(1000)

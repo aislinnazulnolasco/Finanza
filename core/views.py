@@ -17,10 +17,10 @@ from django.core.paginator import Paginator
 from django.urls import reverse,reverse_lazy
 from django.utils import timezone
 from django.views.decorators.http import require_POST, require_GET
-from .models import Usuario,Categoria,Movimiento,Presupuesto,Ahorro,AportacionAhorro,Deuda,AbonoDeuda,GastoFijo,Alerta,CERO
-from .forms import (RegistroForm,AccesoForm,PerfilForm,MovimientoForm,PresupuestoForm,AhorroForm,
+from .models import Usuario,Categoria,Movimiento,Presupuesto,PartidaPresupuesto,Ahorro,AportacionAhorro,Deuda,AbonoDeuda,GastoFijo,Alerta,CERO
+from .forms import (RegistroForm,AccesoForm,PerfilForm,MovimientoForm,PresupuestoForm,PartidaForm,AhorroForm,
                     AportacionForm,DeudaForm,GastoFijoForm,CategoriaForm,AdminUsuarioForm,decorar)
-from .services import resumen,actualizar_alertas,enviar_activacion,activar_cuenta,aportar_ahorro,pagar_gasto_fijo,cancelar_pago_fijo,abonar_deuda,anular_abono_deuda,eliminar_aportacion
+from .services import resumen,actualizar_alertas,enviar_activacion,activar_cuenta,aportar_ahorro,pagar_gasto_fijo,cancelar_pago_fijo,abonar_deuda,anular_abono_deuda,eliminar_aportacion,agregar_partida_a_presupuesto
 
 
 def solo_usuario(func):
@@ -137,7 +137,7 @@ def dashboard(request):
     actualizar_alertas(request.user)
     datos=resumen(request.user,desde,hasta)
     movimientos=Movimiento.objects.filter(usuario=request.user).select_related('categoria')[:7]
-    presupuestos=list(Presupuesto.objects.filter(usuario=request.user,fecha_fin__gte=desde,fecha_inicio__lte=hasta).select_related('categoria'))
+    presupuestos=list(Presupuesto.objects.filter(usuario=request.user,fecha_fin__gte=desde,fecha_inicio__lte=hasta).select_related('categoria').prefetch_related('partidas'))
     alertas=Alerta.objects.filter(usuario=request.user,activa=True,leida=False)[:6]
     datos.update({'titulo':'Resumen financiero','desde':desde,'hasta':hasta,'movimientos':movimientos,
                   'presupuestos':presupuestos,'alertas':alertas,'metas':Ahorro.objects.filter(usuario=request.user)[:3],
@@ -207,9 +207,58 @@ def movimiento_eliminar(request,pk):
 @solo_usuario
 def presupuestos_lista(request):
     actualizar_alertas(request.user)
-    return render(request,'presupuestos.html',{'titulo':'Presupuestos','items':Presupuesto.objects.filter(usuario=request.user).select_related('categoria','fuente_ingreso')})
+    return render(request,'presupuestos.html',{'titulo':'Presupuestos','items':Presupuesto.objects.filter(usuario=request.user).select_related('categoria','fuente_ingreso').prefetch_related('partidas')})
 @solo_usuario
-def presupuesto_crear(request):return _formulario(request,'Nuevo presupuesto',PresupuestoForm,'presupuestos_lista',kwargs={'usuario':request.user})
+def presupuesto_crear(request):
+    form=PresupuestoForm(request.POST or None,usuario=request.user)
+    if request.method=='POST' and form.is_valid():
+        with transaction.atomic():
+            obj=form.save()
+            actualizar_alertas(request.user)
+        if getattr(form,'_juntado',False):
+            messages.success(request,f'Se juntó con tu presupuesto de {obj.categoria.nombre}: ahora su total es ${obj.monto_limite} y tu partida quedó guardada aparte con su propio monto.')
+        else:
+            messages.success(request,'Información guardada correctamente.')
+        return redirect('presupuestos_lista')
+    return render(request,'formulario.html',{'titulo':'Nuevo presupuesto','form':form,'boton':'Crear registro','volver':'presupuestos_lista'})
+@solo_usuario
+def presupuesto_detalle(request,pk):
+    p=get_object_or_404(Presupuesto.objects.select_related('categoria','fuente_ingreso').prefetch_related('partidas'),pk=pk,usuario=request.user)
+    return render(request,'presupuestos_detalle.html',{'titulo':p.nombre,'presupuesto':p,'partidas':p.partidas.all()})
+@solo_usuario
+def partida_crear(request,pk):
+    p=get_object_or_404(Presupuesto,pk=pk,usuario=request.user)
+    form=PartidaForm(request.POST or None)
+    if request.method=='POST' and form.is_valid():
+        try:
+            with transaction.atomic():
+                _presupuesto,_partida,_creado=agregar_partida_a_presupuesto(
+                    usuario=request.user, nombre_partida=form.cleaned_data['nombre'],
+                    categoria=p.categoria, monto=form.cleaned_data['monto'],
+                    periodo=p.periodo, fecha_inicio=p.fecha_inicio, fecha_fin=p.fecha_fin,
+                    fuente_ingreso=p.fuente_ingreso, nombre_presupuesto=p.nombre)
+                actualizar_alertas(request.user)
+        except ValidationError as e:
+            form.add_error(None,e)
+        else:
+            _presupuesto.refresh_from_db()
+            messages.success(request,f'Partida agregada. El presupuesto de {_presupuesto.categoria.nombre if _presupuesto.categoria else "tu presupuesto"} ahora suma ${_presupuesto.monto_limite}.')
+            return redirect('presupuesto_detalle',pk=p.pk)
+    return render(request,'formulario.html',{'titulo':f'Agregar partida a {p.nombre}','form':form,'boton':'Agregar partida','volver_url':reverse('presupuesto_detalle',args=[p.pk])})
+@solo_usuario
+@require_POST
+def partida_eliminar(request,pk):
+    partida=get_object_or_404(PartidaPresupuesto.objects.select_related('presupuesto'),pk=pk,presupuesto__usuario=request.user)
+    presupuesto_id=partida.presupuesto_id
+    presupuesto_nombre=partida.presupuesto.nombre
+    with transaction.atomic():
+        partida.delete()
+        actualizar_alertas(request.user)
+    if Presupuesto.objects.filter(pk=presupuesto_id).exists():
+        messages.success(request,'Partida eliminada y total recalculado.')
+        return redirect('presupuesto_detalle',pk=presupuesto_id)
+    messages.success(request,f'Partida eliminada. Era la última de «{presupuesto_nombre}», así que el presupuesto también se eliminó.')
+    return redirect('presupuestos_lista')
 @solo_usuario
 def presupuesto_editar(request,pk):return _formulario(request,'Editar presupuesto',PresupuestoForm,'presupuestos_lista',instance=get_object_or_404(Presupuesto,pk=pk,usuario=request.user),kwargs={'usuario':request.user})
 @solo_usuario
@@ -361,7 +410,9 @@ def api_presupuestos(request):
     actualizar_alertas(request.user)
     return JsonResponse({'presupuestos':[{'id':p.pk,'nombre':p.nombre,'limite':str(p.monto_limite),
             'gastado':str(p.gasto_actual()),'restante':str(p.monto_restante()),'porcentaje':str(p.porcentaje_consumido()),
-            'excedido':p.esta_excedido()} for p in Presupuesto.objects.filter(usuario=request.user)]})
+            'excedido':p.esta_excedido(),
+            'partidas':[{'nombre':x.nombre,'monto':str(x.monto),'porcentaje':str(p.porcentaje_partida(x))} for x in p.partidas.all()]}
+            for p in Presupuesto.objects.filter(usuario=request.user).prefetch_related('partidas')]})
 
 
 @solo_usuario

@@ -160,6 +160,29 @@ class Presupuesto(models.Model):
         if self.categoria_id: q = q.filter(categoria_id=self.categoria_id)
         return q.aggregate(s=Sum('importe'))['s'] or CERO
 
+    def total_partidas(self):
+        """Suma de las partidas. Si no hay partidas, el presupuesto es de una
+        sola pieza y su total es su propio monto_limite."""
+        if not self.pk: return self.monto_limite
+        return self.partidas.aggregate(s=Sum('monto'))['s'] or CERO
+
+    def tiene_partidas(self):
+        return bool(self.pk) and self.partidas.exists()
+
+    def porcentaje_partida(self, partida):
+        total = self.monto_limite
+        return ((partida.monto / total) * 100).quantize(Decimal('0.1')) if total else CERO
+
+    def sincronizar_total(self):
+        """El total del presupuesto agrupado es siempre la suma de sus partidas.
+        Se actualiza directo en base de datos (no con el objeto en memoria,
+        que puede traer un total viejo tras la validación de la fuente)."""
+        if not self.pk: return
+        total = self.partidas.aggregate(s=Sum('monto'))['s']
+        if total is not None:
+            Presupuesto.objects.filter(pk=self.pk).update(monto_limite=total)
+            self.monto_limite = total
+
     def monto_restante(self):
         return self.monto_limite - self.gasto_actual()
 
@@ -168,6 +191,56 @@ class Presupuesto(models.Model):
 
     def esta_excedido(self):
         return self.gasto_actual() > self.monto_limite
+
+
+class PartidaPresupuesto(models.Model):
+    """Una parte del dinero de un presupuesto agrupado.
+
+    Cuando hay dos o más presupuestos de la misma categoría en el mismo
+    periodo, no se crean presupuestos duplicados: todos viven como partidas
+    de un solo presupuesto maestro, y cada partida conserva su nombre y su
+    monto. El total del presupuesto es siempre la suma de sus partidas.
+    El gasto real se sigue midiendo por categoría y periodo (ver
+    Presupuesto.gasto_actual), no por partida: la partida reparte el límite,
+    no el gasto.
+    """
+    presupuesto = models.ForeignKey(Presupuesto, on_delete=models.CASCADE, related_name='partidas')
+    nombre = models.CharField(max_length=100)
+    monto = models.DecimalField(max_digits=14, decimal_places=2, validators=[MinValueValidator(CENTAVO)])
+    creado_en = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['id']
+        constraints = [models.CheckConstraint(condition=Q(monto__gt=0), name='partida_monto_positivo')]
+
+    def clean(self):
+        if self.monto is not None and self.monto <= 0:
+            raise ValidationError({'monto': 'El monto de la partida debe ser positivo.'})
+
+    @property
+    def porcentaje_del_total(self):
+        total = self.presupuesto.monto_limite
+        return ((self.monto / total) * 100).quantize(Decimal('0.1')) if total else CERO
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+        self.presupuesto.sincronizar_total()
+
+    def delete(self, *args, **kwargs):
+        presupuesto_id = self.presupuesto_id
+        super().delete(*args, **kwargs)
+        # Si se quitó la última partida, el presupuesto queda vacío y se va
+        # también: no tiene sentido un presupuesto sin dinero asignado.
+        p = Presupuesto.objects.filter(pk=presupuesto_id).first()
+        if p:
+            if p.partidas.exists():
+                p.sincronizar_total()
+            else:
+                p.delete()
+
+    def __str__(self):
+        return f'{self.nombre} (${self.monto})'
 
 
 class Ahorro(models.Model):

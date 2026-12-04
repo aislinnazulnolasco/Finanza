@@ -6,7 +6,7 @@ from django.db.models import Q, Sum
 from django.contrib.auth.forms import UserCreationForm, PasswordChangeForm, AuthenticationForm
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
-from .models import Usuario,Categoria,Movimiento,Presupuesto,Ahorro,GastoFijo,Deuda,CERO,CENTAVO
+from .models import Usuario,Categoria,Movimiento,Presupuesto,PartidaPresupuesto,Ahorro,GastoFijo,Deuda,CERO,CENTAVO
 from .validators import validar_nombre
 
 
@@ -83,7 +83,27 @@ class MovimientoForm(forms.ModelForm):
         return m
 
 
+class PartidaForm(forms.ModelForm):
+    """Agregar una partida a un presupuesto ya agrupado: solo nombre y monto;
+    la categoría, el periodo y las fechas son las del presupuesto."""
+    class Meta:
+        model = PartidaPresupuesto
+        fields = ('nombre', 'monto')
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        decorar(self)
+        self.fields['nombre'].label = 'Nombre de la partida'
+        self.fields['nombre'].help_text = 'Ejemplo: Súper, Renta, Gasolina.'
+        self.fields['monto'].label = 'Monto de esta partida ($)'
+
+
 class PresupuestoForm(forms.ModelForm):
+    # Monto de ESTA partida. Si ya existe un presupuesto de esta categoría en
+    # este periodo, este monto se suma a ese presupuesto como una partida y no
+    # se crea un presupuesto duplicado (ver services.agregar_partida_a_presupuesto).
+    nombre_partida = forms.CharField(
+        label='Nombre de esta partida', max_length=100, required=False,
+        help_text='Ejemplo: Súper, Renta, Gasolina. Si ya tienes un presupuesto de esta categoría en este periodo, este monto se suma a ese presupuesto como una partida, no se crea otro.')
     class Meta:
         model=Presupuesto
         fields=('nombre','categoria','monto_limite','periodo','fecha_inicio','fecha_fin','fuente_ingreso')
@@ -96,11 +116,54 @@ class PresupuestoForm(forms.ModelForm):
         self.fields['fuente_ingreso'].required=False
         self.fields['fuente_ingreso'].empty_label='Sin fuente específica'
         decorar(self)
+        if self.instance.pk:
+            # Al editar no se crea partida nueva: el campo no aplica.
+            del self.fields['nombre_partida']
+            if self.instance.tiene_partidas():
+                # El total ya no se escribe a mano: es la suma de las partidas.
+                self.fields['monto_limite'].widget.attrs['readonly'] = True
+                self.fields['monto_limite'].help_text = 'Este presupuesto ya está agrupado: su total es la suma de sus partidas. Para cambiarlo, agrega o quita partidas desde el detalle del presupuesto.'
+        # La fecha final se calcula sola según el periodo (ver static/js/app.js) y no se
+        # escribe a mano: readonly (NO disabled) para que el valor sí se envíe al guardar.
+        # No se recalcula fecha_fin en clean(): la validación del modelo debe seguir
+        # rechazando una fecha final manual incorrecta (ver test_periodicidad_valida);
+        # el cálculo automático vive en el JavaScript y la validación es la red de seguridad.
+        self.fields['fecha_fin'].help_text = 'La fecha final se calcula sola según el periodo elegido y no se puede cambiar a mano. Semanal: 7 días; quincenal: 15 días; mensual: hasta el día anterior al mismo día del mes siguiente.'
+        self.fields['fecha_fin'].widget.attrs['readonly'] = True
     def clean(self):
         data=super().clean()
         self.instance.usuario=self.usuario
         for k,v in data.items():
             if hasattr(self.instance,k):setattr(self.instance,k,v)
+        # Presupuesto agrupado: el total es la suma de sus partidas, no lo que
+        # se escriba a mano en el campo.
+        if self.instance.pk and self.instance.tiene_partidas():
+            data['monto_limite'] = self.instance.total_partidas()
+            self.instance.monto_limite = data['monto_limite']
+        # ¿Ya existe un presupuesto de esta categoría en este periodo? Si sí,
+        # el monto nuevo se sumará como partida: validar el TOTAL sumado
+        # contra la fuente antes de guardar nada.
+        self._presupuesto_existente = None
+        self._juntado = False
+        if not self.instance.pk and data.get('categoria') and data.get('periodo') and data.get('fecha_inicio') and data.get('fecha_fin') and data.get('monto_limite'):
+            q = Presupuesto.objects.filter(usuario=self.usuario, categoria=data['categoria'],
+                periodo=data['periodo'], fecha_inicio=data['fecha_inicio'], fecha_fin=data['fecha_fin'])
+            q = q.filter(fuente_ingreso=data.get('fuente_ingreso')) if data.get('fuente_ingreso') else q.filter(fuente_ingreso__isnull=True)
+            existente = q.first()
+            if existente is not None:
+                existente.monto_limite = existente.monto_limite + data['monto_limite']
+                try:
+                    existente.clean()
+                except ValidationError as exc:
+                    if hasattr(exc, 'message_dict'):
+                        for k, err in exc.message_dict.items():
+                            for msg in err:
+                                self.add_error(k, msg)
+                    else:
+                        self.add_error(None, exc)
+                else:
+                    self._presupuesto_existente = existente
+                    self._juntado = True
         try:self.instance.clean()
         except ValidationError as exc:
             if hasattr(exc,'message_dict'):
@@ -109,8 +172,27 @@ class PresupuestoForm(forms.ModelForm):
             else:self.add_error(None,exc)
         return data
     def save(self,commit=True):
+        if getattr(self, '_juntado', False) and self._presupuesto_existente is not None:
+            # No crear presupuesto duplicado: agregar como partida al existente.
+            from .services import agregar_partida_a_presupuesto
+            d = self.cleaned_data
+            presupuesto, _partida, _creado = agregar_partida_a_presupuesto(
+                usuario=self.usuario,
+                nombre_partida=d.get('nombre_partida') or d['nombre'],
+                categoria=d.get('categoria'), monto=d['monto_limite'],
+                periodo=d['periodo'], fecha_inicio=d['fecha_inicio'],
+                fecha_fin=d['fecha_fin'], fuente_ingreso=d.get('fuente_ingreso'),
+                nombre_presupuesto=d['nombre'])
+            return presupuesto
+        era_nuevo = self.instance.pk is None
         o=super().save(commit=False);o.usuario=self.usuario
         if commit:o.save()
+        if era_nuevo and commit and o.categoria_id:
+            # Primer presupuesto de su categoría: nace con su primera partida,
+            # que es el monto que se acaba de escribir.
+            PartidaPresupuesto.objects.create(
+                presupuesto=o, nombre=self.cleaned_data.get('nombre_partida') or o.nombre,
+                monto=o.monto_limite)
         return o
 
 
